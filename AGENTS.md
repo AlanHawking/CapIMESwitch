@@ -6,7 +6,8 @@
 
 Windows 系统托盘常驻工具:将 CapsLock 重映射为「短按 = 切换输入法(Win+Space)」「长按(默认 ≥500ms,可在选项面板调整)= 切换大小写」。基于 `WH_KEYBOARD_LL` 全局低级键盘钩子,隐藏窗口 + 托盘图标运行,无 GUI 窗口。
 
-- 入口: `src/main.rs`(`#![windows_subsystem = "windows"]`,无控制台)
+- 入口: `src/main.rs`(`#![windows_subsystem = "windows"]`,无控制台;只保留单实例、消息循环、托盘窗口过程与语言路由)
+- 模块划分: `hook.rs`(钩子/注入/定时器)、`tray.rs`(托盘与菜单)、`options.rs`(选项面板)、`autostart.rs`(Run 键/计划任务/提权重启)、`diag.rs`(心跳/漂移/卡死/崩溃取证)、`icons.rs`(ICO 与自绘图标)、`reg.rs`(注册表)、`util.rs`(UTF-16/路径/错误框)、`log.rs`。子模块通过 `use crate::*` 读取根模块的全局状态与常量,通过 `pub(crate)` 暴露入口;新增功能放进对应模块,不要再堆回 `main.rs`
 - 状态机: `src/caps.rs`(纯逻辑,与 Win32 解耦,时间线驱动可单测)
 - 配置: `src/config.rs`(exe 同目录 `config.toml`,缺失/损坏回退默认值)
 - 选项面板: 内嵌于 `src/main.rs`,控件程序化创建,无资源文件

@@ -81,6 +81,14 @@ pub fn is_excluded(exe: &str, list: &[String]) -> bool {
     list.iter().any(|item| item.eq_ignore_ascii_case(exe))
 }
 
+/// 解析长按阈值输入:100-5000 范围内的整数(允许首尾空白),非法返回 None
+pub fn parse_long_press_ms(s: &str) -> Option<u32> {
+    let v = s.trim().parse::<u32>().ok()?;
+    (MIN_LONG_PRESS_MS..=MAX_LONG_PRESS_MS)
+        .contains(&v)
+        .then_some(v)
+}
+
 /// 从路径加载配置:缺失、解析失败或值非法时回退默认
 pub fn load(path: &Path) -> Config {
     std::fs::read_to_string(path)
@@ -222,6 +230,23 @@ mod tests {
     fn is_excluded_rejects_partial_matches_and_empty_list() {
         assert!(!is_excluded("notepad2.exe", &["notepad.exe".to_string()]));
         assert!(!is_excluded("notepad.exe", &[]));
+    }
+
+    #[test]
+    fn parse_long_press_ms_validation() {
+        // 合法值:范围内且容忍首尾空白
+        assert_eq!(parse_long_press_ms("500"), Some(500));
+        assert_eq!(parse_long_press_ms(" 500 "), Some(500));
+        assert_eq!(parse_long_press_ms("100"), Some(100), "下边界");
+        assert_eq!(parse_long_press_ms("5000"), Some(5000), "上边界");
+        // 非法值:越界 / 非数字 / 空 / 负数 / 小数
+        assert_eq!(parse_long_press_ms("99"), None, "低于下边界");
+        assert_eq!(parse_long_press_ms("5001"), None, "高于上边界");
+        assert_eq!(parse_long_press_ms(""), None);
+        assert_eq!(parse_long_press_ms("abc"), None);
+        assert_eq!(parse_long_press_ms("-1"), None);
+        assert_eq!(parse_long_press_ms("0"), None);
+        assert_eq!(parse_long_press_ms("500.5"), None);
     }
 
     #[test]

@@ -153,10 +153,18 @@ Key things to look for / 排查要点：
 
 ```
 ├── src/
-│   ├── main.rs      # Entry: tray, hook, action injection, auto-start, options panel / 入口：托盘、钩子、动作注入、自启动注册、选项面板
-│   ├── caps.rs      # CapsLock short/long-press state machine (pure logic, unit-testable) / 长短按状态机（纯逻辑，可单测）
-│   ├── config.rs    # config.toml read/write (missing/corrupted → defaults) / 配置读写（缺失/损坏回退默认值）
+│   ├── main.rs      # Entry: single instance, message loop, tray window & wnd_proc, language routing / 入口：单实例、消息循环、托盘窗口过程、语言路由
+│   ├── hook.rs      # WH_KEYBOARD_LL hook, state-machine driving, key injection, press timer / 键盘钩子、状态机驱动、按键注入、长按定时器
+│   ├── tray.rs      # Tray icon and right-click menu / 托盘图标与右键菜单
+│   ├── options.rs   # Options panel: controls, layout, save / 选项面板：控件、布局、保存
+│   ├── autostart.rs # Run key, scheduled task, elevated/de-elevated restart / 开机自启动、计划任务、提权/降权重启
+│   ├── diag.rs      # Long-run diagnostics: heartbeat, drift/stuck detection, crash forensics / 长跑诊断：心跳、漂移/卡死检测、崩溃取证
+│   ├── icons.rs     # ICO parsing and self-drawn menu/panel icons / ICO 解析与自绘菜单/面板图标
+│   ├── reg.rs       # Registry helpers (REG_SZ / REG_DWORD) / 注册表读写
+│   ├── util.rs      # UTF-16, exe-relative paths, error box / UTF-16、exe 相对路径、错误提示框
 │   ├── log.rs       # Runtime diagnostics log: levels, rotation, deferred queue, session summary / 诊断日志：分级、轮转、钩子缓冲队列、会话摘要
+│   ├── caps.rs      # CapsLock short/long-press state machine (pure logic, unit-testable) / 长短按状态机（纯逻辑，可单测）
+│   ├── config.rs    # config.toml read/write + validation (missing/corrupted → defaults) / 配置读写与校验（缺失/损坏回退默认值）
 │   └── i18n.rs      # Language enum & 8-language user-facing string table (pure logic, unit-testable) / 语言枚举与八国语言用户可见字符串表（纯逻辑，可单测）
 ├── docs/
 │   ├── adr/         # Architecture decision records / 架构决策记录
