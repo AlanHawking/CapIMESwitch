@@ -17,7 +17,7 @@ pub enum Action {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum State {
+pub enum State {
     /// 空闲
     Idle,
     /// CapsLock 已按下,等待 500ms 判定
@@ -41,6 +41,16 @@ impl Default for CapsWatcher {
 impl CapsWatcher {
     pub const fn new() -> Self {
         Self { state: State::Idle }
+    }
+
+    /// 当前状态(诊断/看门狗用)
+    pub fn state(&self) -> State {
+        self.state
+    }
+
+    /// 强制回到空闲(释放丢失的 keyup 导致状态卡死时由看门狗兜底)
+    pub fn reset(&mut self) {
+        self.state = State::Idle;
     }
 
     /// CapsLock 按下(非注入事件)。
@@ -97,6 +107,18 @@ impl CapsWatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reset_recovers_from_stuck_hold() {
+        let mut w = CapsWatcher::new();
+        assert!(w.on_caps_down());
+        assert_eq!(w.state(), State::Held);
+        w.reset();
+        assert_eq!(w.state(), State::Idle);
+        // 重置后新的按下能重新计时,松开仍是短按
+        assert!(w.on_caps_down());
+        assert_eq!(w.on_caps_up(), Action::SwitchIme);
+    }
 
     #[test]
     fn tap_within_threshold_switches_ime() {

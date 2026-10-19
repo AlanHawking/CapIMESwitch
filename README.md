@@ -114,8 +114,40 @@ The installer supports bilingual (Chinese/English) UI and installs to `%LOCALAPP
 
 ## Testing / 测试与验证
 
-- `cargo test`：unit tests for the `caps.rs` short/long-press state machine, `main.rs` registry read/write and ICO parsing, and `config.rs` config read/write & validation / `caps.rs` 长短按状态机、`main.rs` 注册表读写与 ICO 解析、`config.rs` 配置读写与校验的单元测试
-- `smoke.ps1`：smoke test verifying process launch, hidden-window creation, single-instance mutex, and cleanup / 冒烟测试，验证进程启动、隐藏窗口创建、单实例互斥与清理
+- `cargo test`：unit tests for the `caps.rs` short/long-press state machine, `main.rs` registry read/write and ICO parsing, `config.rs` config read/write & validation, and `log.rs` log rotation/session parsing / `caps.rs` 长短按状态机、`main.rs` 注册表读写与 ICO 解析、`config.rs` 配置读写与校验、`log.rs` 日志轮转与会话解析的单元测试
+- `smoke.ps1`：smoke test verifying process launch, hidden-window creation, single-instance mutex, clean exit via `WM_CLOSE`, and startup/exit markers in the log / 冒烟测试，验证进程启动、隐藏窗口创建、单实例互斥、`WM_CLOSE` 正常退出，以及日志中的启动/退出标记
+
+## Diagnostics / 日志与排障
+
+Runtime diagnostics are written to `cap-ime-switch.log` beside the exe. If that directory is not writable (e.g. installed under `Program Files`), the log falls back to `%LOCALAPPDATA%\CapIMESwitch\cap-ime-switch.log`. The file is UTF-8 and rotated to `.1` at 2 MB.
+
+运行期诊断日志写入 exe 同目录 `cap-ime-switch.log`；目录不可写（例如装在 `Program Files`）时回退到 `%LOCALAPPDATA%\CapIMESwitch\cap-ime-switch.log`。UTF-8，超过 2 MB 轮转为 `.1`。
+
+The log is aimed at the two intermittent long-run failures: the process silently disappearing, and the tray icon remaining while CapsLock stops working. Each line starts with a tag.
+
+日志用于定位「运行数小时后静默退出」与「托盘还在但 CapsLock 失效」两类问题，行首带标签：
+
+| Tag | Content / 内容 |
+|---|---|
+| `[session]` | 上次是否正常退出、最后活动时间 / whether the previous run ended cleanly, its last activity time |
+| `[hb]` | 5 分钟心跳：运行时长、钩子回调计数、最后一次钩子事件距今、状态机状态、CapsLock 实际/期望值、句柄/GDI/USER/内存、前台进程及是否提权 / heartbeat |
+| `[hook]` | CapsLock 按下/松开判定、被其它键取消（含自动重复）、排除程序直通、回调耗时、未收到事件却发生的 CapsLock 状态变化 / hook decisions and timing |
+| `[timer]` `[input]` | SetTimer 失败、SendInput 失败/延迟（UIPI、安全桌面、输入队列阻塞） / timer and injection failures |
+| `[watchdog]` | 状态机卡在 Held、定时器与状态不一致、主线程超过 2 分钟未派发消息 / stuck state and blocked message loop |
+| `[power]` `[tray]` | 休眠/唤醒、关机/注销、资源管理器重启与托盘重建 / power, session, Explorer restart |
+| `[exit] clean reason=...` | 正常退出标记 / clean-exit marker |
+| `[fatal]` | panic/未处理异常；同时在 exe 同目录写 `cap-ime-switch.dmp` / crash + minidump |
+
+Key things to look for / 排查要点：
+
+- **下次启动出现 `[session] 上次运行未记录正常退出`**：进程没有走到清理流程——崩溃、被杀（杀软/反作弊）、或系统关机。有 `[fatal]` 与 `.dmp` 即崩溃；没有 `[fatal]` 多为被外部结束。最后心跳时间可锁定大致时刻。
+- **托盘还在但 CapsLock 失效**，按以下顺序看：
+  - `[hook] CapsLock 状态在未收到本程序事件的情况下变化`：Windows 已把低级钩子摘除（回调超时），或别的程序改写了状态。
+  - `[hb]` 中 `last_hook` 在你持续敲键盘时仍不断增大：钩子没有收到事件。
+  - `[hook] 回调耗时 ...` 或 `[input] ... 注入耗时`：回调接近/超过 `LowLevelHooksTimeout`（默认 300 ms），这是钩子被静默摘除的最常见原因。
+  - `[watchdog] 主线程已 ... 未派发消息`：消息循环被阻塞，钩子回调同样无法执行。
+  - `[hb]` 中 `fg=xxx(提权)`：前台是提权程序，非提权的钩子收不到其键盘输入（UIPI），需开启「以管理员身份启动」。
+  - `[hook] ... 命中排除列表`：该程序在排除列表中，CapsLock 按设计直通。
 
 ## Directory structure / 目录结构
 
@@ -124,6 +156,7 @@ The installer supports bilingual (Chinese/English) UI and installs to `%LOCALAPP
 │   ├── main.rs      # Entry: tray, hook, action injection, auto-start, options panel / 入口：托盘、钩子、动作注入、自启动注册、选项面板
 │   ├── caps.rs      # CapsLock short/long-press state machine (pure logic, unit-testable) / 长短按状态机（纯逻辑，可单测）
 │   ├── config.rs    # config.toml read/write (missing/corrupted → defaults) / 配置读写（缺失/损坏回退默认值）
+│   ├── log.rs       # Runtime diagnostics log: levels, rotation, deferred queue, session summary / 诊断日志：分级、轮转、钩子缓冲队列、会话摘要
 │   └── i18n.rs      # Language enum & 8-language user-facing string table (pure logic, unit-testable) / 语言枚举与八国语言用户可见字符串表（纯逻辑，可单测）
 ├── docs/
 │   ├── adr/         # Architecture decision records / 架构决策记录

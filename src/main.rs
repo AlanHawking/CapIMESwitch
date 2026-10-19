@@ -11,38 +11,52 @@
 mod caps;
 mod config;
 mod i18n;
+mod log;
 
 use i18n::Lang;
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use windows_sys::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, GetLastError, HWND, LPARAM,
-    LRESULT, POINT, RECT, SIZE, SYSTEMTIME, WAIT_OBJECT_0, WPARAM,
+    ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, GENERIC_WRITE, GetLastError, HANDLE,
+    HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, POINT, RECT, SIZE, WAIT_OBJECT_0, WPARAM,
 };
 use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
+use windows_sys::Win32::Security::{
+    GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+};
+use windows_sys::Win32::Storage::FileSystem::{CREATE_ALWAYS, CreateFileW, FILE_ATTRIBUTE_NORMAL};
 use windows_sys::Win32::Graphics::Gdi::{
     DEFAULT_GUI_FONT, GetDC, GetStockObject, GetTextExtentPoint32W, ReleaseDC, SelectObject,
     SetBkMode, SetTextColor, TRANSPARENT, WHITE_BRUSH, BI_RGB, BITMAPINFO, BITMAPINFOHEADER,
     DIB_RGB_COLORS, CreateDIBSection, CreateBitmap, DeleteObject, HBRUSH, HBITMAP, HDC,
     CreateSolidBrush, DrawTextW, DT_CENTER, DT_SINGLELINE, DT_VCENTER, InflateRect, RoundRect,
 };
+use windows_sys::Win32::System::Diagnostics::Debug::{
+    EXCEPTION_POINTERS, MINIDUMP_EXCEPTION_INFORMATION, MiniDumpNormal, MiniDumpWriteDump,
+    SetUnhandledExceptionFilter,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+use windows_sys::Win32::System::ProcessStatus::{
+    K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+};
+use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
-    RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE,
-    REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE,
+    RegSetValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE,
+    REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateMutexW, CreateProcessW, GetExitCodeProcess, OpenProcess, QueryFullProcessImageNameW,
-    WaitForSingleObject, CREATE_NO_WINDOW, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
-    STARTUPINFOW,
+    CreateMutexW, CreateProcessW, GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess,
+    GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId, GetExitCodeProcess,
+    GetGuiResources, GetProcessHandleCount, GetThreadPriority, OpenProcess, OpenProcessToken,
+    QueryFullProcessImageNameW, WaitForSingleObject, CREATE_NO_WINDOW, PROCESS_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, TrackMouseEvent, TRACKMOUSEEVENT, TME_LEAVE, INPUT, INPUT_KEYBOARD, KEYBDINPUT,
-    KEYEVENTF_KEYUP, VK_CAPITAL, VK_LWIN, VK_SPACE,
+    GetKeyState, SendInput, TrackMouseEvent, TRACKMOUSEEVENT, TME_LEAVE, INPUT, INPUT_KEYBOARD,
+    KEYBDINPUT, KEYEVENTF_KEYUP, VK_CAPITAL, VK_LWIN, VK_SPACE,
 };
 use windows_sys::Win32::UI::HiDpi::{
     GetDpiForSystem, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -70,12 +84,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, WS_EX_CLIENTEDGE, ICON_BIG,
     ICON_SMALL,
     WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_SETICON,
-    TranslateMessage, UnhookWindowsHookEx, HC_ACTION, HHOOK, HMENU, HWND_MESSAGE, HICON,
-    IDI_APPLICATION, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MB_ICONERROR, MB_OK, MF_CHECKED,
-    MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MIIM_BITMAP, MENUITEMINFOW, MSG,
+    TranslateMessage, UnhookWindowsHookEx, ChangeWindowMessageFilterEx, HC_ACTION, HHOOK, HMENU,
+    HICON, IDI_APPLICATION, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MB_ICONERROR, MB_OK, MF_CHECKED,
+    MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MIIM_BITMAP, MENUITEMINFOW, MSG, MSGFLT_ALLOW,
     SetMenuItemInfoW, TPM_RETURNCMD, TPM_RIGHTBUTTON, WH_KEYBOARD_LL, WM_APP,
-    WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_DRAWITEM,
+    WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_KEYDOWN, WM_KEYUP,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_DRAWITEM, WM_POWERBROADCAST, WM_QUERYENDSESSION,
         WM_NULL, WM_RBUTTONUP, WM_SETFONT, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WS_CAPTION,
     WS_CHILD, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
     WNDCLASSW,
@@ -92,14 +106,31 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 /// 按钮勾选状态值
 const BST_CHECKED: usize = 1;
 
-use caps::{Action, CapsWatcher};
+use caps::{Action, CapsWatcher, State};
 
 /// SetTimer 定时器 id
 const CAPS_TIMER_ID: usize = 1;
 /// 托盘图标补建重试定时器 id(登录时托盘区域未就绪的竞态兜底)
 const TRAY_RETRY_TIMER_ID: usize = 2;
+/// 诊断看门狗定时器 id(心脏状态/卡死检测/缓冲日志落盘)
+const WATCHDOG_TIMER_ID: usize = 3;
 /// 托盘图标补建重试间隔(毫秒)
 const TRAY_RETRY_MS: u32 = 2000;
+/// 看门狗巡检间隔
+const WATCHDOG_INTERVAL_MS: u32 = 30_000;
+/// 心跳日志间隔(5 分钟;首条在启动约 30s 后)
+const HEARTBEAT_MS: u64 = 5 * 60 * 1000;
+/// 首条心跳延迟(启动后 30s)
+const FIRST_HEARTBEAT_DELAY_MS: u64 = 30_000;
+/// 状态机停留在 Held 超过该时长视为 keyup 丢失(定时器也没到期),强制复位
+const STUCK_HOLD_MS: u64 = 10_000;
+/// 单个钩子回调超过该时长记 WARN:系统默认 LowLevelHooksTimeout 为 300ms,
+/// 超时会被 Windows 静默摘除钩子(托盘仍在但 CapsLock 失效的典型原因)
+const SLOW_HOOK_MS: u64 = 100;
+/// 主线程超过该时长未派发消息即判定消息循环被阻塞(钩子回调同样无法执行)
+const STALL_WARN_MS: u64 = 120_000;
+/// 后台看门狗线程巡检间隔
+const WATCHDOG_THREAD_MS: u64 = 15_000;
 /// 托盘图标 uID
 const TRAY_ICON_ID: u32 = 1;
 /// 托盘回调消息(WM_APP + 1)
@@ -211,6 +242,62 @@ static TRAY_HWND: AtomicUsize = AtomicUsize::new(0);
 /// TaskbarCreated 动态消息号(资源管理器重启后重建图标)
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 
+// ---------- 诊断计数器(长时间运行问题取证) ----------
+
+/// 钩子回调次数(不区分按键)
+static HOOK_CALLS: AtomicU64 = AtomicU64::new(0);
+static CAPS_DOWNS: AtomicU64 = AtomicU64::new(0);
+static CAPS_UPS: AtomicU64 = AtomicU64::new(0);
+/// 按住期间的其它键按下次数(含键盘自动重复,会取消本次长按判定)
+static OTHER_KEY_DOWNS: AtomicU64 = AtomicU64::new(0);
+/// 因其它键而取消的 CapsLock 手势数
+static CANCELLED_COUNT: AtomicU64 = AtomicU64::new(0);
+static SWITCH_IME_COUNT: AtomicU64 = AtomicU64::new(0);
+static CAPS_TOGGLE_COUNT: AtomicU64 = AtomicU64::new(0);
+/// SendInput 失败次数(UIPI/安全桌面等)
+static SEND_FAIL_COUNT: AtomicU64 = AtomicU64::new(0);
+/// 命中排除列表而直通的 CapsLock 事件数
+static EXCLUDED_CAPS_COUNT: AtomicU64 = AtomicU64::new(0);
+/// 钩子回调耗时超过 SLOW_HOOK_MS 的次数
+static SLOW_HOOK_COUNT: AtomicU64 = AtomicU64::new(0);
+/// 观测到的单次钩子回调最大耗时(毫秒)
+static MAX_HOOK_MS: AtomicU64 = AtomicU64::new(0);
+/// 最近一次收到非注入键盘事件的时刻(GetTickCount64)
+static LAST_HOOK_TICK: AtomicU64 = AtomicU64::new(0);
+/// 进程启动时刻(计算运行时长;GetTickCount64 是系统开机时长,不能直接用)
+static START_TICK: AtomicU64 = AtomicU64::new(0);
+/// 主线程最近一次派发消息的时刻
+static LAST_PUMP_TICK: AtomicU64 = AtomicU64::new(0);
+/// 最近一次心跳日志时刻
+static LAST_HEARTBEAT_TICK: AtomicU64 = AtomicU64::new(0);
+/// 本次 CapsLock 按下进入 Held 的时刻
+static HOLD_START_TICK: AtomicU64 = AtomicU64::new(0);
+/// 本程序认知的 CapsLock 开关状态(合成事件/直通事件后维护)
+static EXPECT_CAPS_ON: AtomicBool = AtomicBool::new(false);
+/// 自上次巡检以来是否有 CapsLock 直通(排除程序)事件
+static NATIVE_CAPS_PASS: AtomicBool = AtomicBool::new(false);
+/// 托盘菜单弹出中(避免把模态菜单误判为主线程阻塞)
+static MENU_OPEN: AtomicBool = AtomicBool::new(false);
+/// 消息循环阻塞是否已告警(每次阻塞只告警一次)
+static STALL_WARNED: AtomicBool = AtomicBool::new(false);
+/// 排除列表存在但读不到前景进程时的告警节流时刻
+static LAST_EXCL_WARN_TICK: AtomicU64 = AtomicU64::new(0);
+/// 退出原因(写入正常退出标记)
+static EXIT_REASON: Mutex<Option<&'static str>> = Mutex::new(None);
+
+/// 单调毫秒时钟
+fn now_tick() -> u64 {
+    unsafe { GetTickCount64() }
+}
+
+/// 记录退出原因(仅首次,用于 [exit] 行)
+fn set_exit_reason(reason: &'static str) {
+    let mut slot = EXIT_REASON.lock();
+    if slot.is_none() {
+        *slot = Some(reason);
+    }
+}
+
 
 /// 从 ICO 中挑选与目标尺寸最接近的原生图像条目,使其能被"原样"给定或最小缩放。
 /// 保证托盘/窗口在当前 DPI 下命中精确像素尺寸,避免 shell 缩放引入模糊与色偏。
@@ -262,12 +349,12 @@ fn load_app_icon() -> Option<HICON> {
     let target = ((16u32 * dpi + 48) / 96).min(256);
     let icon = match icon_from_resource(target) {
         Some(h) => {
-            log_write(&format!("托盘图标:从 exe 资源加载 {target}px"));
+            log::info(&format!("托盘图标:从 exe 资源加载 {target}px"));
             Some(h)
         }
         None => {
             let err = unsafe { GetLastError() };
-            log_write(&format!("托盘图标:资源加载失败(GetLastError={err}),回退内存解析 {target}px"));
+            log::warn(&format!("托盘图标:资源加载失败(GetLastError={err}),回退内存解析 {target}px"));
             ico_for_size(APP_ICON_BYTES, target).and_then(|(ptr, len)| unsafe {
                 let icon = CreateIconFromResource(ptr, len, 1, 0x00030000);
                 (!icon.is_null()).then_some(icon)
@@ -302,24 +389,105 @@ fn icon_from_resource(target: u32) -> Option<HICON> {
 }
 
 fn main() {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_default();
+    let log_file = log::init(&exe_dir);
+    // 上一会话摘要必须在写启动行之前读取(只看 [hb]/[exit] 标记,顺序并非强制)
+    let previous = log::previous_session();
+
+    // panic 会先经过 hook 再 abort(extern "system" 回调不允许 unwind),
+    // 因此这里必须把 panic 信息落盘,否则托盘程序会"静默消失"
+    std::panic::set_hook(Box::new(|info| {
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown".to_string());
+        log::crash(&format!("panic at {location}: {info}"));
+        log::flush_deferred();
+    }));
+
     unsafe {
+        // 未处理异常(访问违例等)先记录再写 minidump,最后交还系统
+        SetUnhandledExceptionFilter(Some(unhandled_exception_filter));
         // 声明 Per-Monitor V2 DPI 感知。进程默认 DPI-unaware,托盘图标会被 26H1 走
         // 系统 DPI 虚拟化/位图拉伸路径合成(表现为红底+模糊、悬停重绘恢复);
         // PMv2 后 shell 用当前 DPI 高清路径渲染。必须在任何窗口创建前调用。
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        log_write(&format!(
-            "CapIMESwitch v{} 启动 exe={:?}",
-            env!("CARGO_PKG_VERSION"),
-            std::env::current_exe().unwrap_or_default()
+    }
+
+    log::info(&format!(
+        "CapIMESwitch v{} 启动 pid={} tid={} exe={:?} 管理员={}",
+        env!("CARGO_PKG_VERSION"),
+        unsafe { GetCurrentProcessId() },
+        unsafe { GetCurrentThreadId() },
+        std::env::current_exe().unwrap_or_default(),
+        is_elevated()
+    ));
+    log_previous_session(previous);
+    log::info(&format!("日志文件: {}(超过 2MB 轮转为 .1)", log_file.display()));
+
+    // 尽早加载持久化设置(缺失或损坏时保持默认值),让后续错误提示使用正确语言
+    if let Some(path) = config_path() {
+        let cfg = config::load(&path);
+        let lang = resolve_language(&cfg.language);
+        log::info(&format!(
+            "配置: 文件={} 存在={} 延迟={}ms 排除={:?} 语言={}({}) 管理员模式={}",
+            path.display(),
+            path.exists(),
+            cfg.long_press_ms,
+            cfg.exclude_processes,
+            cfg.language,
+            lang.code(),
+            cfg.run_as_admin
         ));
-        // 尽早加载持久化设置(缺失或损坏时保持默认值),让后续错误提示使用正确语言
-        if let Some(path) = config_path() {
-            let cfg = config::load(&path);
-            *LONG_PRESS_MS.lock() = cfg.long_press_ms;
-            *EXCLUDE_PROCESSES.lock() = cfg.exclude_processes;
-            *LANGUAGE.lock() = resolve_language(&cfg.language);
-            RUN_AS_ADMIN.store(cfg.run_as_admin, Ordering::Relaxed);
-        }
+        *LONG_PRESS_MS.lock() = cfg.long_press_ms;
+        *EXCLUDE_PROCESSES.lock() = cfg.exclude_processes;
+        *LANGUAGE.lock() = lang;
+        RUN_AS_ADMIN.store(cfg.run_as_admin, Ordering::Relaxed);
+    }
+
+    // 环境快照:系统版本、提权状态、DPI、钩子超时策略、CapsLock 初始状态。
+    // LowLevelHooksTimeout 是低级钩子回调的硬超时(默认 300ms),超时会被系统静默摘钩。
+    let build = reg_read_value(
+        HKEY_LOCAL_MACHINE,
+        r"SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+        "CurrentBuildNumber",
+    )
+    .unwrap_or_else(|| "?".to_string());
+    let product = reg_read_value(
+        HKEY_LOCAL_MACHINE,
+        r"SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+        "ProductName",
+    )
+    .unwrap_or_else(|| "Windows".to_string());
+    let hook_timeout = reg_read_dword(
+        HKEY_CURRENT_USER,
+        r"Control Panel\Desktop",
+        "LowLevelHooksTimeout",
+    )
+    .map(|v| format!("{v}ms"))
+    .unwrap_or_else(|| "缺省(默认 300ms)".to_string());
+    let caps_on = caps_lock_on();
+    EXPECT_CAPS_ON.store(caps_on, Ordering::Relaxed);
+    log::info(&format!(
+        "环境: {product} build={build} dpi={} 线程优先级={} CapsLock={} LowLevelHooksTimeout={hook_timeout} 参数={:?}",
+        unsafe { GetDpiForSystem() },
+        unsafe { GetThreadPriority(GetCurrentThread()) },
+        if caps_on { "开" } else { "关" },
+        std::env::args().collect::<Vec<_>>()
+    ));
+    let now = now_tick();
+    START_TICK.store(now, Ordering::Relaxed);
+    LAST_PUMP_TICK.store(now, Ordering::Relaxed);
+    LAST_HOOK_TICK.store(now, Ordering::Relaxed);
+    LAST_HEARTBEAT_TICK.store(
+        now.saturating_sub(HEARTBEAT_MS - FIRST_HEARTBEAT_DELAY_MS),
+        Ordering::Relaxed,
+    );
+
+    unsafe {
         // 单实例:命名互斥体跨进程唯一(类名仅进程内有效,不能用于跨进程检测)。
         // --restart(提权/降权重启子实例)轮询等待旧实例退出释放互斥体后再进入。
         let restarting = std::env::args().any(|a| a == RESTART_ARG);
@@ -334,7 +502,7 @@ fn main() {
             let m = CreateMutexW(std::ptr::null_mut(), 0, mutex_name.as_ptr());
             if m.is_null() {
                 let err = GetLastError();
-                log_write(&format!("创建实例锁失败 GetLastError={err}"));
+                log::error(&format!("创建实例锁失败 GetLastError={err}"));
                 show_error(tr().err_instance_lock);
                 return;
             }
@@ -344,12 +512,12 @@ fn main() {
             // 已有实例:非重启场景直接退出;重启场景轮询等待旧实例释放
             CloseHandle(m);
             if !restarting {
-                log_write("检测到已有实例,退出");
+                log::warn("检测到已有实例,退出");
                 show_error(tr().err_already_running);
                 return;
             }
             if std::time::Instant::now() >= deadline {
-                log_write("重启等待旧实例退出超时");
+                log::warn("重启等待旧实例退出超时");
                 show_error(tr().err_already_running);
                 return;
             }
@@ -361,77 +529,104 @@ fn main() {
 
         if !register_window_class(hmod) {
             let err = GetLastError();
-            log_write(&format!("注册主窗口类失败 GetLastError={err}"));
+            log::error(&format!("注册主窗口类失败 GetLastError={err}"));
             show_error(&tpl(tr().err_register_class, &[&err]));
             return;
         }
-        log_write("主窗口类注册成功");
+        log::info("主窗口类注册成功");
         if !register_options_window_class(hmod) {
             let err = GetLastError();
-            log_write(&format!("注册选项面板窗口类失败 GetLastError={err}"));
+            log::error(&format!("注册选项面板窗口类失败 GetLastError={err}"));
             show_error(&tpl(tr().err_register_options_class, &[&err]));
             return;
         }
-        log_write("选项面板窗口类注册成功");
+        log::info("选项面板窗口类注册成功");
 
         let hwnd = create_hidden_window(hmod);
         if hwnd.is_null() {
             let err = GetLastError();
-            log_write(&format!("创建托盘窗口失败 GetLastError={err}"));
+            log::error(&format!("创建托盘窗口失败 GetLastError={err}"));
             show_error(tr().err_create_tray_window);
             return;
         }
         TRAY_HWND.store(hwnd as usize, Ordering::Relaxed);
-        log_write(&format!("托盘窗口创建成功 hwnd={hwnd:?}"));
+        log::info(&format!("托盘窗口创建成功 hwnd={hwnd:?}"));
 
-        // 监听资源管理器重启(托盘图标丢失时自动重建)
+        // 监听资源管理器重启(托盘图标丢失时自动重建)。
+        // 窗口是普通顶层窗口(不可见),才能收到 TaskbarCreated 广播与关机/休眠消息;
+        // 提权实例还需放行 shell(中完整性)发来的注册消息,否则会被 UIPI 挡掉。
         let class_name = to_utf16("TaskbarCreated");
-        TASKBAR_CREATED_MSG.store(
-            RegisterWindowMessageW(class_name.as_ptr()),
-            Ordering::Relaxed,
-        );
+        let taskbar_msg = RegisterWindowMessageW(class_name.as_ptr());
+        TASKBAR_CREATED_MSG.store(taskbar_msg, Ordering::Relaxed);
+        if taskbar_msg != 0
+            && ChangeWindowMessageFilterEx(hwnd, taskbar_msg, MSGFLT_ALLOW, std::ptr::null_mut()) == 0
+        {
+            log::warn(&format!(
+                "TaskbarCreated 消息过滤器设置失败 GetLastError={},资源管理器重启后托盘图标可能无法重建",
+                GetLastError()
+            ));
+        }
 
         // 登录/开机阶段 Explorer 通知区域可能尚未就绪,Shell_NotifyIconW 会返回
         // E_FAIL(0x80004005)。托盘图标失败不致命——键盘钩子不依赖托盘,照常安装;
         // 启动补建重试定时器,托盘就绪后自动添加,避免提权登录时程序直接退出。
         if !add_tray_icon(hwnd) {
             let err = GetLastError();
-            log_write(&format!("添加托盘图标失败 GetLastError={err},启动补建重试"));
+            log::warn(&format!("添加托盘图标失败 GetLastError={err},启动补建重试"));
             SetTimer(hwnd, TRAY_RETRY_TIMER_ID, TRAY_RETRY_MS, None);
         } else {
-            log_write("托盘图标添加成功");
+            log::info("托盘图标添加成功");
         }
 
         let hook: HHOOK = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), hmod, 0);
         if hook.is_null() {
             let err = GetLastError();
-            log_write(&format!("安装键盘钩子失败 GetLastError={err}"));
+            log::error(&format!("安装键盘钩子失败 GetLastError={err}"));
             show_error(&tpl(tr().err_install_hook, &[&err]));
             return;
         }
-        log_write("键盘钩子安装成功,进入消息循环");
+        log::info(&format!("键盘钩子安装成功 hook={hook:?},进入消息循环"));
 
         // 提权模式:确保开机提权启动计划任务存在(创建仅提权上下文可成功,
         // 失败非致命——本会话仍以管理员运行,仅影响下次开机)
         ensure_scheduled_task();
 
+        // 看门狗:周期性心跳、卡死检测、钩子事件日志落盘
+        if SetTimer(hwnd, WATCHDOG_TIMER_ID, WATCHDOG_INTERVAL_MS, None) == 0 {
+            log::error(&format!(
+                "创建诊断看门狗定时器失败 GetLastError={},心跳/卡死检测不可用",
+                GetLastError()
+            ));
+        }
+        start_watchdog_thread();
+
         // 消息泵:派发托盘回调、WM_TIMER 与 WM_DESTROY 给窗口过程
         let mut msg: MSG = std::mem::zeroed();
         loop {
             let ret = GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0);
-            match ret {
-                -1 => break,
-                0 => break, // WM_QUIT
-                _ => {
-                    TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                }
+            if ret == -1 {
+                let err = GetLastError();
+                set_exit_reason("消息循环错误");
+                log::error(&format!("GetMessageW 失败 GetLastError={err},退出消息循环"));
+                break;
             }
+            if ret == 0 {
+                break; // WM_QUIT
+            }
+            LAST_PUMP_TICK.store(now_tick(), Ordering::Relaxed);
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
         }
 
-        log_write("程序退出");
+        let reason = (*EXIT_REASON.lock()).unwrap_or("WM_QUIT");
+        log::info(&format!(
+            "[exit] clean reason={reason} uptime={}s",
+            now_tick().saturating_sub(START_TICK.load(Ordering::Relaxed)) / 1000
+        ));
+        log::flush_deferred();
         KillTimer(hwnd, CAPS_TIMER_ID);
         KillTimer(hwnd, TRAY_RETRY_TIMER_ID);
+        KillTimer(hwnd, WATCHDOG_TIMER_ID);
         remove_tray_icon(hwnd);
         destroy_menu_icon_bitmaps();
         destroy_panel_icons();
@@ -463,7 +658,12 @@ unsafe fn register_window_class(hmod: *mut core::ffi::c_void) -> bool {
     RegisterClassW(&wc) != 0
 }
 
-/// 创建隐藏消息窗口(不显示、不在任务栏)
+/// 创建隐藏顶层窗口(不显示、不在任务栏)。
+///
+/// 必须是普通顶层窗口而不是 message-only 窗口:message-only 窗口不接收广播消息,
+/// 收不到 `TaskbarCreated`(资源管理器重启)、`WM_QUERYENDSESSION`/`WM_ENDSESSION`
+/// (关机/注销)与 `WM_POWERBROADCAST`(休眠/唤醒),这些正是长时间运行后异常的
+/// 常见触发点。窗口 style=0 且从未 ShowWindow,不会出现在任务栏/Alt+Tab。
 unsafe fn create_hidden_window(hmod: *mut core::ffi::c_void) -> HWND {
     let class_name = to_utf16(WINDOW_CLASS);
     let title = to_utf16("CapIMESwitch");
@@ -476,7 +676,7 @@ unsafe fn create_hidden_window(hmod: *mut core::ffi::c_void) -> HWND {
         0,
         0,
         0,
-        HWND_MESSAGE, // 消息窗口父级,窗口完全不可见
+        std::ptr::null_mut(),
         std::ptr::null_mut(),
         hmod,
         std::ptr::null_mut(),
@@ -509,19 +709,82 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 // 登录竞态补建:托盘就绪后添加成功即停止重试
                 if add_tray_icon(hwnd) {
                     KillTimer(hwnd, TRAY_RETRY_TIMER_ID);
-                    log_write("托盘图标补建成功(重试)");
+                    log::info("托盘图标补建成功(重试)");
                 }
+            } else if wparam == WATCHDOG_TIMER_ID as _ {
+                watchdog_tick();
             }
             0
         }
+        WM_QUERYENDSESSION => {
+            // 关机/注销/重启(含 Windows 更新自动重启):进程随后会被系统结束,
+            // 若日志在这里中断,启动侧会把上一会话判为「未记录正常退出」
+            log::warn(&format!(
+                "[power] WM_QUERYENDSESSION: 系统准备关机/注销/重启 lparam=0x{:X}",
+                lparam
+            ));
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_ENDSESSION => {
+            let ending = wparam != 0;
+            log::warn(&format!(
+                "[power] WM_ENDSESSION wparam={wparam}: {}",
+                if ending {
+                    "会话确实结束(关机/注销/重启),进程随后被系统终止"
+                } else {
+                    "关机被取消,进程继续运行"
+                }
+            ));
+            if ending {
+                // 先落盘钩子缓冲,再写退出标记,避免标记被后续日志行覆盖
+                log::flush_deferred();
+                log::info("[exit] clean reason=系统会话结束(关机/注销/重启)");
+            } else {
+                log::flush_deferred();
+            }
+            0
+        }
+        WM_POWERBROADCAST => {
+            let evt = wparam as u32;
+            match evt {
+                0x0004 => log::warn("[power] 系统即将休眠(PBT_APMSUSPEND)"),
+                0x0007 | 0x0012 => {
+                    // 睡眠可能发生在按住 CapsLock 期间:timer 与状态机可能停在 Held,
+                    // 唤醒后先复位,避免钩子线程恢复后热键第一次无响应
+                    WATCHER.lock().reset();
+                    disarm_timer();
+                    HOLD_START_TICK.store(0, Ordering::Relaxed);
+                    LAST_PUMP_TICK.store(now_tick(), Ordering::Relaxed);
+                    let actual = caps_lock_on();
+                    EXPECT_CAPS_ON.store(actual, Ordering::Relaxed);
+                    log::warn(&format!(
+                        "[power] 系统已唤醒(0x{evt:04X}),状态机已复位,CapsLock 实际={actual}"
+                    ));
+                }
+                _ => {}
+            }
+            1 // TRUE
+        }
+        WM_CLOSE => {
+            log::warn("[ui] 收到 WM_CLOSE");
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_DESTROY => {
+            set_exit_reason("托盘窗口销毁");
             PostQuitMessage(0);
             0
         }
         m if m == TASKBAR_CREATED_MSG.load(Ordering::Relaxed) => {
-            // Explorer 重启:重建托盘图标;若重试定时器仍在跑,成功即停止
+            // Explorer 重启(TaskbarCreated):重建托盘图标;若重试定时器仍在跑,成功即停止
             if add_tray_icon(hwnd) {
                 KillTimer(hwnd, TRAY_RETRY_TIMER_ID);
+                log::info("[tray] 资源管理器重启,托盘图标已重建");
+            } else {
+                log::warn(&format!(
+                    "[tray] 资源管理器重启后重建托盘图标失败 GetLastError={},启动重试",
+                    GetLastError()
+                ));
+                SetTimer(hwnd, TRAY_RETRY_TIMER_ID, TRAY_RETRY_MS, None);
             }
             0
         }
@@ -607,6 +870,8 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     let mut pt = POINT { x: 0, y: 0 };
     GetCursorPos(&mut pt);
     // TPM_RETURNCMD:返回值即选中的命令 ID
+    // 菜单是模态循环,期间消息循环不派发消息;标记出来避免看门狗误报主线程阻塞
+    MENU_OPEN.store(true, Ordering::Relaxed);
     let cmd = TrackPopupMenu(
         menu,
         TPM_RIGHTBUTTON | TPM_RETURNCMD,
@@ -616,16 +881,27 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         hwnd,
         std::ptr::null(),
     );
+    MENU_OPEN.store(false, Ordering::Relaxed);
     DestroyMenu(menu);
+    log::info(&format!("[menu] 托盘菜单选择 cmd={cmd}"));
 
     match cmd as usize {
         ID_MENU_AUTOSTART => {
-            if !toggle_autostart() {
+            if toggle_autostart() {
+                log::info(&format!(
+                    "[menu] 开机启动已{}",
+                    if is_autostart_enabled() { "启用" } else { "关闭" }
+                ));
+            } else {
+                log::warn("[menu] 切换开机启动失败");
                 show_error(tr().err_toggle_autostart);
             }
         }
         ID_MENU_OPTIONS => open_options_panel(hwnd),
-        ID_MENU_EXIT => PostQuitMessage(0),
+        ID_MENU_EXIT => {
+            set_exit_reason("托盘菜单退出");
+            PostQuitMessage(0);
+        }
         _ if (cmd as usize) >= ID_MENU_LANG_FIRST && (cmd as usize) < ID_MENU_LANG_FIRST + Lang::all().len() => {
             let idx = (cmd as usize) - ID_MENU_LANG_FIRST;
             if let Some(lang) = Lang::all().get(idx) {
@@ -697,13 +973,13 @@ fn set_language(lang: Lang) {
         }
         *cur = lang;
     }
-    log_write(&format!("切换语言: {}", lang.code()));
+    log::info(&format!("切换语言: {}", lang.code()));
     unsafe { update_tray_tooltip() };
     if let Some(path) = config_path() {
         let mut cfg = config::load(&path);
         cfg.language = lang.code().to_string();
         if !config::save(&cfg, &path) {
-            log_write("保存语言设置失败");
+            log::warn("保存语言设置失败");
         }
     }
 }
@@ -1320,9 +1596,9 @@ fn delete_scheduled_task() -> bool {
 unsafe fn ensure_scheduled_task() {
     if RUN_AS_ADMIN.load(Ordering::Relaxed) && is_elevated() && !scheduled_task_exists() {
         if create_scheduled_task() {
-            log_write(&format!("开机提权启动计划任务已创建: {ELEVATED_TASK_NAME}"));
+            log::info(&format!("开机提权启动计划任务已创建: {ELEVATED_TASK_NAME}"));
         } else {
-            log_write("创建开机提权启动计划任务失败");
+            log::warn("创建开机提权启动计划任务失败");
             show_error(tr().err_create_elevated_task);
         }
     }
@@ -1349,7 +1625,10 @@ fn restart_elevated() -> bool {
             SW_HIDE,
         );
         let ok = (ret as usize) > 32;
-        log_write(&format!("提权重启: ShellExecuteW ret={:?} ok={ok}", ret as usize));
+        log::info(&format!("提权重启: ShellExecuteW ret={:?} ok={ok}", ret as usize));
+        if ok {
+            set_exit_reason("提权重启");
+        }
         ok
     }
 }
@@ -1368,15 +1647,16 @@ fn restart_unelevated() -> bool {
         "/Create /F /SC ONCE /ST 23:59 /RL LIMITED /TN \"{DE_ELEVATE_TASK}\" /TR \"\\\"{exe}\\\" {RESTART_ARG}\""
     );
     if !run_schtasks(&create) {
-        log_write("降权重启失败: 创建一次性降权任务失败");
+        log::warn("降权重启失败: 创建一次性降权任务失败");
         return false;
     }
     if !run_schtasks(&format!("/Run /TN \"{DE_ELEVATE_TASK}\"")) {
-        log_write("降权重启失败: 触发一次性降权任务失败");
+        log::warn("降权重启失败: 触发一次性降权任务失败");
         run_schtasks(&format!("/Delete /F /TN \"{DE_ELEVATE_TASK}\""));
         return false;
     }
-    log_write("降权重启: 一次性降权任务已触发");
+    log::info("降权重启: 一次性降权任务已触发");
+    set_exit_reason("降权重启");
     true
 }
 
@@ -1398,44 +1678,163 @@ fn config_path() -> Option<std::path::PathBuf> {
         .map(|p| p.join("config.toml"))
 }
 
-// ---------- 日志 ----------
+// ---------- 诊断辅助 ----------
 
-/// 日志文件路径:exe 同目录 cap-ime-switch.log
-fn log_path() -> Option<std::path::PathBuf> {
-    std::env::current_exe()
-        .ok()?
-        .parent()
-        .map(|p| p.join("cap-ime-switch.log"))
-}
-
-/// 本地时间戳字符串(用于日志行前缀)
-fn log_timestamp() -> String {
+/// 读取 REG_DWORD(HKCU\Control Panel\Desktop\LowLevelHooksTimeout 等)
+fn reg_read_dword(root: HKEY, subkey: &str, name: &str) -> Option<u32> {
     unsafe {
-        let mut st: SYSTEMTIME = std::mem::zeroed();
-        GetLocalTime(&mut st);
-        format!(
-            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}",
-            st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds
-        )
+        let subkey_w = to_utf16(subkey);
+        let name_w = to_utf16(name);
+        let mut key: HKEY = std::ptr::null_mut();
+        if RegOpenKeyExW(root, subkey_w.as_ptr(), 0, KEY_QUERY_VALUE, &mut key) != ERROR_SUCCESS
+            || key.is_null()
+        {
+            return None;
+        }
+        let mut value: u32 = 0;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        let mut value_type: REG_VALUE_TYPE = 0;
+        let status = RegQueryValueExW(
+            key,
+            name_w.as_ptr(),
+            std::ptr::null(),
+            &mut value_type,
+            &mut value as *mut u32 as *mut u8,
+            &mut size,
+        );
+        RegCloseKey(key);
+        (status == ERROR_SUCCESS && value_type == REG_DWORD && size == 4).then_some(value)
     }
 }
 
-/// 追加写日志(exe 同目录 cap-ime-switch.log):超过 1MB 时清空重写,失败静默
-fn log_write(msg: &str) {
-    use std::io::Write;
-    let Some(path) = log_path() else { return };
-    if let Ok(meta) = std::fs::metadata(&path) {
-        if meta.len() > 1024 * 1024 {
-            let _ = std::fs::write(&path, b"");
+/// 前台窗口所属进程是否提权(UIPI 下提权窗口的键盘输入不会到达本钩子)
+fn process_is_elevated(pid: u32) -> bool {
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return false;
         }
+        let mut token: HANDLE = std::ptr::null_mut();
+        let mut elevated = false;
+        if OpenProcessToken(process, TOKEN_QUERY, &mut token) != 0 {
+            let mut info: TOKEN_ELEVATION = std::mem::zeroed();
+            let mut ret = 0u32;
+            if GetTokenInformation(
+                token,
+                TokenElevation,
+                &mut info as *mut TOKEN_ELEVATION as *mut _,
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut ret,
+            ) != 0
+            {
+                elevated = info.TokenIsElevated != 0;
+            }
+            CloseHandle(token);
+        }
+        CloseHandle(process);
+        elevated
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    {
-        let _ = writeln!(f, "{} {}", log_timestamp(), msg);
+}
+
+/// 前台窗口、进程 exe 名与提权状态(仅心跳巡检调用,不在钩子内调用)
+fn foreground_process_info() -> Option<(String, bool)> {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            return None;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 {
+            return None;
+        }
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 1024];
+        let mut size = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(process, 0, buf.as_mut_ptr(), &mut size);
+        CloseHandle(process);
+        if ok == 0 {
+            return None;
+        }
+        let name = String::from_utf16_lossy(&buf[..size as usize]);
+        let name = std::path::Path::new(&name)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_lowercase())?;
+        Some((name, process_is_elevated(pid)))
     }
+}
+
+/// CapsLock 当前开关状态(GetKeyState 低位的 toggle 位;
+/// GetAsyncKeyState 的低位是"自上次调用后是否按下",不能用于判断开关)
+fn caps_lock_on() -> bool {
+    unsafe { GetKeyState(VK_CAPITAL as i32) & 1 != 0 }
+}
+
+/// 记录上一会话如何结束(启动时最先写,便于判断上次是否异常消失)
+fn log_previous_session(prev: Option<log::PreviousSession>) {
+    match prev {
+        Some(p) if p.clean() => log::info(&format!("[session] {}", p.summary())),
+        Some(p) => log::warn(&format!("[session] {}", p.summary())),
+        None => log::info("[session] 无历史日志(首次运行或日志已轮转)"),
+    }
+}
+
+// ---------- 崩溃取证 ----------
+
+/// 未处理异常过滤器:记录异常码与地址,写 minidump 后交还系统(WER)
+unsafe extern "system" fn unhandled_exception_filter(info: *const EXCEPTION_POINTERS) -> i32 {
+    let (code, address) = if info.is_null() || (*info).ExceptionRecord.is_null() {
+        (0u32, 0usize)
+    } else {
+        let rec = &*(*info).ExceptionRecord;
+        (rec.ExceptionCode as u32, rec.ExceptionAddress as usize)
+    };
+    log::crash(&format!(
+        "未处理异常 code=0x{code:08X} address=0x{address:X}(崩溃转储随后写入 exe 同目录)"
+    ));
+    match write_crash_dump(info) {
+        Some(path) => log::crash(&format!("已写入崩溃转储: {}", path.display())),
+        None => log::crash("崩溃转储写入失败"),
+    }
+    // 0 = EXCEPTION_CONTINUE_SEARCH:继续交给 Windows 错误报告,保留系统事件记录
+    0
+}
+
+/// 生成 MiniDumpNormal 崩溃转储(覆盖旧文件)
+unsafe fn write_crash_dump(info: *const EXCEPTION_POINTERS) -> Option<std::path::PathBuf> {
+    let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    let path = dir.join("cap-ime-switch.dmp");
+    let wide = to_utf16(&path.display().to_string());
+    let file = CreateFileW(
+        wide.as_ptr(),
+        GENERIC_WRITE,
+        0,
+        std::ptr::null(),
+        CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        std::ptr::null_mut(),
+    );
+    if file == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let mut mei: MINIDUMP_EXCEPTION_INFORMATION = std::mem::zeroed();
+    mei.ThreadId = GetCurrentThreadId();
+    mei.ExceptionPointers = info as *mut EXCEPTION_POINTERS;
+    mei.ClientPointers = 0;
+    let ok = MiniDumpWriteDump(
+        GetCurrentProcess(),
+        GetCurrentProcessId(),
+        file,
+        MiniDumpNormal,
+        &mei,
+        std::ptr::null(),
+        std::ptr::null(),
+    );
+    CloseHandle(file);
+    (ok != 0).then_some(path)
 }
 
 // ---------- 选项面板 ----------
@@ -1499,7 +1898,7 @@ unsafe fn open_options_panel(owner: HWND) {
     }
     OPTIONS_OPEN.store(true, Ordering::Relaxed);
     OPTIONS_HWND.store(hwnd as usize, Ordering::Relaxed);
-    log_write(&format!("打开选项面板 hwnd={hwnd:?}"));
+    log::info(&format!("打开选项面板 hwnd={hwnd:?}"));
     create_options_controls(hwnd, hmod);
     // 标题栏图标与程序托盘图标一致
     if let Some(icon) = load_app_icon() {
@@ -1605,13 +2004,13 @@ unsafe fn on_help_icon_click(parent: HWND, ctrl_id: usize) {
             *pinned = None;
             drop(pinned);
             hide_help_bar(parent);
-            log_write(&format!("帮助说明已隐藏: ctrl_id={ctrl_id}"));
+            log::info(&format!("帮助说明已隐藏: ctrl_id={ctrl_id}"));
             return;
         }
         *pinned = Some(ctrl_id);
     }
     show_help_bar(parent, ctrl_id);
-    log_write(&format!("帮助说明固定显示: ctrl_id={ctrl_id}"));
+    log::info(&format!("帮助说明固定显示: ctrl_id={ctrl_id}"));
 }
 
 /// 子类化问号图标控件:悬浮(WM_MOUSEMOVE)显示说明栏,移开(WM_MOUSELEAVE)隐藏,
@@ -1797,7 +2196,7 @@ unsafe fn create_options_controls(parent: HWND, hmod: *mut core::ffi::c_void) {
     let help_x = lay.help_x;
     let right_x = lay.right_x;
     let right_w = lay.right_w;
-    log_write(&format!(
+    log::info(&format!(
         "选项面板布局: 客户区宽={} 标题宽={} 问号x={help_x} 输入列x={right_x} 宽={right_w}",
         client.right, lay.max_label
     ));
@@ -2244,11 +2643,11 @@ unsafe fn save_options(hwnd: HWND) {
         run_as_admin: want_admin,
     };
     if !config::save(&cfg, &path) {
-        log_write("保存 config.toml 失败");
+        log::error("保存 config.toml 失败");
         show_error(tr().err_save_failed);
         return;
     }
-    log_write(&format!(
+    log::info(&format!(
         "保存设置: 延迟={ms}ms 排除={exclude:?} 语言={} 管理员={want_admin}",
         lang.code()
     ));
@@ -2285,7 +2684,7 @@ unsafe fn save_options(hwnd: HWND) {
             }
     };
     if !ok {
-        log_write("保存开机自启动设置失败");
+        log::warn("保存开机自启动设置失败");
         show_error(tr().err_save_autostart);
         return;
     }
@@ -2300,7 +2699,7 @@ unsafe fn save_options(hwnd: HWND) {
         if is_elevated() {
             // 已提权:无需重启,静默确保任务存在
             if !scheduled_task_exists() && !create_scheduled_task() {
-                log_write("创建开机提权启动计划任务失败");
+                log::warn("创建开机提权启动计划任务失败");
                 show_error(tr().err_create_elevated_task);
             }
             DestroyWindow(hwnd);
@@ -2319,7 +2718,7 @@ unsafe fn save_options(hwnd: HWND) {
                 run_as_admin: false,
             };
             config::save(&rollback, &path);
-            log_write("用户取消 UAC,管理员模式回滚");
+            log::info("用户取消 UAC,管理员模式回滚");
             show_error(tr().err_uac_cancelled);
         }
         return;
@@ -2328,7 +2727,7 @@ unsafe fn save_options(hwnd: HWND) {
     DestroyWindow(hwnd);
     if is_elevated() {
         if scheduled_task_exists() && !delete_scheduled_task() {
-            log_write("删除开机提权启动计划任务失败");
+            log::warn("删除开机提权启动计划任务失败");
             show_error(tr().err_delete_elevated_task);
         }
         if restart_unelevated() {
@@ -2339,13 +2738,14 @@ unsafe fn save_options(hwnd: HWND) {
         }
     } else if scheduled_task_exists() && !delete_scheduled_task() {
         // 未提权却残留任务(罕见):无权限删除,提示用户
-        log_write("未提权删除计划任务失败");
+        log::warn("未提权删除计划任务失败");
         show_error(tr().err_delete_elevated_task);
     }
 }
 
-/// 以消息框展示致命错误
+/// 以消息框展示致命错误(先落日志:消息框可能无人值守或被遮挡)
 fn show_error(message: &str) {
+    log::error(&format!("[ui] 错误提示: {message}"));
     unsafe {
         let text = to_utf16(message);
         let title = to_utf16("CapIMESwitch");
@@ -2360,13 +2760,41 @@ fn show_error(message: &str) {
 
 // ---------- 键盘钩子 ----------
 
-/// 排除程序列表是否命中当前前景进程;列表为空时直接返回 false(不查窗口)
+/// 最近一次非 CapsLock 按下的 vk(识别键盘自动重复导致的取消)
+static LAST_OTHER_VK: AtomicU32 = AtomicU32::new(0);
+
+/// 排除程序列表是否命中当前前景进程;列表为空时直接返回 false(不查窗口)。
+/// 注意:本函数在低级键盘钩子回调内执行,返回前不能做文件 I/O。
 fn is_excluded_process() -> bool {
     let list = EXCLUDE_PROCESSES.lock();
     if list.is_empty() {
         return false;
     }
-    foreground_exe_name().is_some_and(|exe| config::is_excluded(&exe, &list))
+    match foreground_exe_name() {
+        Some(exe) => {
+            let hit = config::is_excluded(&exe, &list);
+            if hit {
+                log::defer_info(format!("[hook] 前景进程 {exe} 命中排除列表,CapsLock 直通"));
+            }
+            hit
+        }
+        None => {
+            // 提权/受保护进程可能连查询都拿不到;节流到每分钟一条
+            let now = now_tick();
+            let last = LAST_EXCL_WARN_TICK.load(Ordering::Relaxed);
+            if now.saturating_sub(last) >= 60_000
+                && LAST_EXCL_WARN_TICK
+                    .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+            {
+                log::defer_warn(
+                    "[hook] 排除列表已配置,但无法读取前景进程(可能为提权/受保护进程),本次未排除"
+                        .to_string(),
+                );
+            }
+            false
+        }
+    }
 }
 
 /// 前景窗口所属进程的 exe 文件名(小写),查询失败返回 None。
@@ -2401,16 +2829,33 @@ fn foreground_exe_name() -> Option<String> {
 }
 
 /// 低级键盘钩子回调。返回 1 表示吞掉该事件。
+///
+/// 回调内只做内存操作与原子计数;任何需要落盘的日志都走 `log::defer_*`,
+/// 由看门狗/后台线程写入文件——低级钩子回调超过 LowLevelHooksTimeout(默认 300ms)
+/// 会被 Windows 静默摘除,表现正是「托盘还在但 CapsLock 失效」。
 unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let started = now_tick();
+    let mut vk = 0u32;
+    let mut is_caps = false;
+    let mut excluded = false;
+    let mut swallow = false;
+
     if code == HC_ACTION as i32 {
         let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
+        vk = kb.vkCode;
 
         // 我们注入的事件带 LLKHF_INJECTED,直接放行,避免递归
         if kb.flags & LLKHF_INJECTED == 0 {
-            let is_caps = kb.vkCode == VK_CAPITAL as u32;
+            HOOK_CALLS.fetch_add(1, Ordering::Relaxed);
+            LAST_HOOK_TICK.store(started, Ordering::Relaxed);
+            is_caps = kb.vkCode == VK_CAPITAL as u32;
             // 排除程序:CapsLock 恢复原始行为,不进入状态机、不吞事件
-            let excluded = is_caps && is_excluded_process();
-            if !excluded {
+            excluded = is_caps && is_excluded_process();
+            if excluded {
+                EXCLUDED_CAPS_COUNT.fetch_add(1, Ordering::Relaxed);
+                // 系统会按原生行为翻转 CapsLock,巡检时用于区分「直通」与「钩子失效」
+                NATIVE_CAPS_PASS.store(true, Ordering::Relaxed);
+            } else {
                 let action = match wparam as u32 {
                     WM_KEYDOWN | WM_SYSKEYDOWN => on_key_down(kb.vkCode),
                     WM_KEYUP | WM_SYSKEYUP => on_key_up(kb.vkCode),
@@ -2422,10 +2867,25 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
                     if let Some(act) = action {
                         execute(act);
                     }
-                    return 1;
+                    swallow = true;
                 }
             }
         }
+    }
+
+    let elapsed = now_tick().saturating_sub(started);
+    if elapsed > 0 {
+        MAX_HOOK_MS.fetch_max(elapsed, Ordering::Relaxed);
+    }
+    if elapsed >= SLOW_HOOK_MS {
+        SLOW_HOOK_COUNT.fetch_add(1, Ordering::Relaxed);
+        log::defer_warn(format!(
+            "[hook] 回调耗时 {elapsed}ms(vk=0x{vk:X} caps={is_caps} excluded={excluded}),接近系统 LowLevelHooksTimeout(默认 300ms),可能导致钩子被摘除"
+        ));
+    }
+
+    if swallow {
+        return 1;
     }
     CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
 }
@@ -2433,15 +2893,31 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
 /// 任意键按下(不含 CapsLock 本身)
 fn on_key_down(vk: u32) -> Option<Action> {
     if vk == VK_CAPITAL as u32 {
+        CAPS_DOWNS.fetch_add(1, Ordering::Relaxed);
         let mut w = WATCHER.lock();
+        let before = w.state();
         if w.on_caps_down() {
+            HOLD_START_TICK.store(now_tick(), Ordering::Relaxed);
+            log::defer_info(format!("[hook] CapsLock 按下 state={before:?} -> Held"));
             arm_timer();
+        } else {
+            // 自动重复的 keydown:保持计时不变,记录状态便于排查卡死
+            log::defer_info(format!("[hook] CapsLock 重复按下 state={before:?},忽略"));
         }
         None
     } else {
+        OTHER_KEY_DOWNS.fetch_add(1, Ordering::Relaxed);
+        let prev_vk = LAST_OTHER_VK.swap(vk, Ordering::Relaxed);
         let mut w = WATCHER.lock();
+        let before = w.state();
         if w.on_other_key() {
+            CANCELLED_COUNT.fetch_add(1, Ordering::Relaxed);
+            let held = now_tick().saturating_sub(HOLD_START_TICK.load(Ordering::Relaxed));
+            let repeat = if prev_vk == vk { "(自动重复)" } else { "" };
             disarm_timer();
+            log::defer_info(format!(
+                "[hook] 长按被其它键取消 vk=0x{vk:X}{repeat} held={held}ms state={before:?}"
+            ));
         }
         None
     }
@@ -2451,28 +2927,51 @@ fn on_key_up(vk: u32) -> Option<Action> {
     if vk != VK_CAPITAL as u32 {
         return None;
     }
+    CAPS_UPS.fetch_add(1, Ordering::Relaxed);
     disarm_timer();
     let mut w = WATCHER.lock();
-    match w.on_caps_up() {
+    let before = w.state();
+    let action = w.on_caps_up();
+    let held = now_tick().saturating_sub(HOLD_START_TICK.load(Ordering::Relaxed));
+    HOLD_START_TICK.store(0, Ordering::Relaxed);
+    log::defer_info(format!(
+        "[hook] CapsLock 松开 state={before:?} -> {action:?} held={held}ms"
+    ));
+    match action {
         Action::SwitchIme => Some(Action::SwitchIme),
         _ => None,
     }
 }
 
-/// 500ms 定时器到期
+/// 长按阈值定时器到期
 fn on_timer_tick() {
     let mut w = WATCHER.lock();
+    let before = w.state();
     if w.on_timer() == Action::ToggleCapsLock {
         disarm_timer();
+        let held = now_tick().saturating_sub(HOLD_START_TICK.load(Ordering::Relaxed));
+        log::defer_info(format!("[hook] 长按触发 state={before:?} held={held}ms"));
         execute(Action::ToggleCapsLock);
+    } else {
+        // 通常是松开时已 KillTimer,队列里残留的 WM_TIMER
+        log::defer_info(format!("[timer] 到期但 state={before:?},忽略"));
     }
 }
 
 /// 执行动作:注入合成按键事件
 fn execute(action: Action) {
     match action {
-        Action::SwitchIme => send_win_space(),
-        Action::ToggleCapsLock => send_caps_toggle(),
+        Action::SwitchIme => {
+            SWITCH_IME_COUNT.fetch_add(1, Ordering::Relaxed);
+            send_win_space();
+        }
+        Action::ToggleCapsLock => {
+            CAPS_TOGGLE_COUNT.fetch_add(1, Ordering::Relaxed);
+            if send_caps_toggle() {
+                let next = !EXPECT_CAPS_ON.load(Ordering::Relaxed);
+                EXPECT_CAPS_ON.store(next, Ordering::Relaxed);
+            }
+        }
         Action::None => {}
     }
 }
@@ -2494,6 +2993,34 @@ fn make_key_input(vk: u16, keyup: bool) -> INPUT {
     }
 }
 
+/// 注入一组按键并记录失败/耗时。SendInput 在提权前台、安全桌面、
+/// 输入队列拥塞时可能失败或阻塞——这正是「按键无效」的另一类原因。
+fn send_inputs(label: &str, inputs: &[INPUT]) -> bool {
+    let started = now_tick();
+    let sent = unsafe {
+        SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            std::mem::size_of::<INPUT>() as i32,
+        )
+    };
+    let elapsed = now_tick().saturating_sub(started);
+    let ok = sent as usize == inputs.len();
+    if !ok {
+        SEND_FAIL_COUNT.fetch_add(1, Ordering::Relaxed);
+        let err = unsafe { GetLastError() };
+        log::defer_warn(format!(
+            "[input] {label} 注入失败 sent={sent}/{} GetLastError={err}(提权前台/安全桌面/输入队列阻塞时会失败)",
+            inputs.len()
+        ));
+    } else if elapsed >= SLOW_HOOK_MS / 2 {
+        log::defer_warn(format!(
+            "[input] {label} 注入耗时 {elapsed}ms,输入队列可能被阻塞(游戏/全屏/安全桌面)"
+        ));
+    }
+    ok
+}
+
 /// 模拟 Win+Space:切换输入法
 fn send_win_space() {
     let inputs = [
@@ -2502,28 +3029,16 @@ fn send_win_space() {
         make_key_input(VK_SPACE, true),
         make_key_input(VK_LWIN, true),
     ];
-    unsafe {
-        SendInput(
-            inputs.len() as u32,
-            inputs.as_ptr(),
-            std::mem::size_of::<INPUT>() as i32,
-        );
-    }
+    send_inputs("Win+Space", &inputs);
 }
 
 /// 合成 CapsLock 按下+释放:切换大小写状态(LED 同步)
-fn send_caps_toggle() {
+fn send_caps_toggle() -> bool {
     let inputs = [
         make_key_input(VK_CAPITAL, false),
         make_key_input(VK_CAPITAL, true),
     ];
-    unsafe {
-        SendInput(
-            inputs.len() as u32,
-            inputs.as_ptr(),
-            std::mem::size_of::<INPUT>() as i32,
-        );
-    }
+    send_inputs("CapsLock", &inputs)
 }
 
 // ---------- 定时器 ----------
@@ -2533,8 +3048,12 @@ fn arm_timer() {
     if !*armed {
         let hwnd = TRAY_HWND.load(Ordering::Relaxed) as HWND;
         let ms = *LONG_PRESS_MS.lock();
-        unsafe {
-            SetTimer(hwnd, CAPS_TIMER_ID, ms, None);
+        // SetTimer 失败时不置位:否则后续按下永远不会重新计时,长按功能静默失效
+        if unsafe { SetTimer(hwnd, CAPS_TIMER_ID, ms, None) } == 0 {
+            log::defer_warn(format!(
+                "[timer] SetTimer 失败(ms={ms},hwnd={hwnd:?}),长按判定本次不可用"
+            ));
+            return;
         }
         *armed = true;
     }
@@ -2549,6 +3068,157 @@ fn disarm_timer() {
         }
         *armed = false;
     }
+}
+
+// ---------- 看门狗(长时间运行问题取证) ----------
+
+/// 每 30s 巡检一次:落盘钩子事件日志、修复卡死状态、检测 CapsLock 状态漂移、心跳。
+fn watchdog_tick() {
+    log::flush_deferred();
+    let now = now_tick();
+
+    // 1) 状态机卡在 Held:keyup 丢失或 SetTimer 失败,热键将一直无响应
+    let state = WATCHER.lock().state();
+    if state == State::Held {
+        let since = HOLD_START_TICK.load(Ordering::Relaxed);
+        let held_ms = now.saturating_sub(since);
+        if since != 0 && held_ms >= STUCK_HOLD_MS {
+            log::warn(&format!(
+                "[watchdog] 状态机在 Held 停留 {held_ms}ms 且长按未触发(可能丢失 keyup/定时器创建失败),强制复位"
+            ));
+            WATCHER.lock().reset();
+            disarm_timer();
+            HOLD_START_TICK.store(0, Ordering::Relaxed);
+        }
+    } else {
+        HOLD_START_TICK.store(0, Ordering::Relaxed);
+    }
+
+    // 2) 状态与定时器不一致(任一方向都意味着后续热键行为异常)
+    let state = WATCHER.lock().state();
+    let armed = *TIMER_ARMED.lock();
+    if armed != (state == State::Held) {
+        log::warn(&format!(
+            "[watchdog] 定时器与状态机不一致 state={state:?} armed={armed},已复位"
+        ));
+        if armed {
+            disarm_timer();
+        }
+        if state == State::Held {
+            WATCHER.lock().reset();
+        }
+    }
+
+    // 3) CapsLock 状态漂移:钩子被系统摘除后原生 CapsLock 会自行翻转,
+    //    而本程序没有收到任何事件/没有注入动作——这是「钩子失效」最可靠的间接证据。
+    let actual = caps_lock_on();
+    let expected = EXPECT_CAPS_ON.load(Ordering::Relaxed);
+    if actual != expected {
+        if NATIVE_CAPS_PASS.swap(false, Ordering::Relaxed) {
+            log::info(&format!(
+                "[hook] CapsLock 状态由排除程序的直通事件改变({expected}->{actual}),已同步"
+            ));
+        } else {
+            log::warn(&format!(
+                "[hook] CapsLock 状态在未收到本程序事件的情况下变化({expected}->{actual}):钩子可能已被系统摘除,或其它程序改写了状态"
+            ));
+        }
+        EXPECT_CAPS_ON.store(actual, Ordering::Relaxed);
+    } else {
+        NATIVE_CAPS_PASS.store(false, Ordering::Relaxed);
+    }
+
+    // 4) 消息窗口是否还活着(窗口销毁后钩子回调与托盘消息都会失效)
+    let hwnd = TRAY_HWND.load(Ordering::Relaxed) as HWND;
+    if hwnd.is_null() || unsafe { IsWindow(hwnd) } == 0 {
+        log::error("[watchdog] 托盘消息窗口已不存在,键盘钩子回调/托盘事件无法继续工作");
+    }
+
+    // 5) 心跳
+    let last_hb = LAST_HEARTBEAT_TICK.load(Ordering::Relaxed);
+    if now.saturating_sub(last_hb) >= HEARTBEAT_MS {
+        LAST_HEARTBEAT_TICK.store(now, Ordering::Relaxed);
+        log_heartbeat(now);
+    }
+}
+
+/// 心跳行:最后一次钩子事件的年龄是判断钩子是否还活着的关键。
+fn log_heartbeat(now: u64) {
+    let state = WATCHER.lock().state();
+    let armed = *TIMER_ARMED.lock();
+    let last_hook = LAST_HOOK_TICK.load(Ordering::Relaxed);
+    let (handles, gdi, user, ws_kb, commit_kb) = process_stats();
+    let fg = match foreground_process_info() {
+        Some((name, true)) => format!("{name}(提权)"),
+        Some((name, false)) => name,
+        None => "未知".to_string(),
+    };
+    log::info(&format!(
+        "[hb] uptime={}s hook_calls={} last_hook={}s caps_down={} caps_up={} other_key={} cancelled={} switch_ime={} caps_toggle={} send_fail={} excluded={} slow={} max_hook={}ms state={state:?} armed={armed} caps_on={} expect={} handles={handles} gdi={gdi} user={user} ws={ws_kb}KB commit={commit_kb}KB fg={fg}",
+        now.saturating_sub(START_TICK.load(Ordering::Relaxed)) / 1000,
+        HOOK_CALLS.load(Ordering::Relaxed),
+        now.saturating_sub(last_hook) / 1000,
+        CAPS_DOWNS.load(Ordering::Relaxed),
+        CAPS_UPS.load(Ordering::Relaxed),
+        OTHER_KEY_DOWNS.load(Ordering::Relaxed),
+        CANCELLED_COUNT.load(Ordering::Relaxed),
+        SWITCH_IME_COUNT.load(Ordering::Relaxed),
+        CAPS_TOGGLE_COUNT.load(Ordering::Relaxed),
+        SEND_FAIL_COUNT.load(Ordering::Relaxed),
+        EXCLUDED_CAPS_COUNT.load(Ordering::Relaxed),
+        SLOW_HOOK_COUNT.load(Ordering::Relaxed),
+        MAX_HOOK_MS.load(Ordering::Relaxed),
+        caps_lock_on(),
+        EXPECT_CAPS_ON.load(Ordering::Relaxed),
+    ));
+}
+
+/// 进程资源快照(句柄/GDI/USER 对象/工作集/提交量),用于发现长时间运行后的泄漏
+fn process_stats() -> (u32, u32, u32, usize, usize) {
+    unsafe {
+        let mut handles = 0u32;
+        GetProcessHandleCount(GetCurrentProcess(), &mut handles);
+        let gdi = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+        let user = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
+        let mut counters: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+        counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        let mut ws_kb = 0usize;
+        let mut commit_kb = 0usize;
+        if K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) != 0 {
+            ws_kb = counters.WorkingSetSize / 1024;
+            commit_kb = counters.PagefileUsage / 1024;
+        }
+        (handles, gdi, user, ws_kb, commit_kb)
+    }
+}
+
+/// 独立后台线程:主线程消息循环被阻塞时,低级键盘钩子回调同样无法执行。
+/// 定时器消息也依赖消息循环,因此必须在独立线程里检测。
+fn start_watchdog_thread() {
+    std::thread::Builder::new()
+        .name("diagnostics".to_string())
+        .spawn(|| loop {
+            std::thread::sleep(std::time::Duration::from_millis(WATCHDOG_THREAD_MS));
+            // 主线程卡住时,钩子缓冲日志仍需要有人落盘
+            log::flush_deferred();
+            if MENU_OPEN.load(Ordering::Relaxed) {
+                // 托盘菜单是模态循环,不代表异常
+                STALL_WARNED.store(false, Ordering::Relaxed);
+                continue;
+            }
+            let age = now_tick().saturating_sub(LAST_PUMP_TICK.load(Ordering::Relaxed));
+            if age >= STALL_WARN_MS {
+                if !STALL_WARNED.swap(true, Ordering::Relaxed) {
+                    log::warn(&format!(
+                        "[watchdog] 主线程已 {}s 未派发消息:低级键盘钩子回调会被系统判定超时并摘除(托盘仍在但按键失效)",
+                        age / 1000
+                    ));
+                }
+            } else if age < 30_000 {
+                STALL_WARNED.store(false, Ordering::Relaxed);
+            }
+        })
+        .ok();
 }
 
 // ---------- UTF-16 工具 ----------

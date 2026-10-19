@@ -79,17 +79,22 @@ powershell -ExecutionPolicy Bypass -File smoke.ps1
 - **自启动**: 普通模式走 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 值名 `CapIMESwitch`,托盘菜单勾选切换;卸载时 setup.iss 的 `[Code]` 段删除该值。提权模式(面板「以管理员身份启动」勾选)改用计划任务 `CapIMESwitchElevated`(`schtasks /SC ONLOGON /RL HIGHEST`,仅提权上下文可创建/删除),登录时静默提权启动,解决 UIPI 导致管理员窗口内钩子失效;两模式互斥,提权模式下 Run 键强制清除
 - **选项面板**: 托盘菜单「选项」打开设置窗口(类名 `CapIMESwitchOptionsWindow`)。开机启动勾选框与右键菜单共享 Run 键状态(保存时才写入,两个入口显示一致),提权模式下该菜单项置灰禁用;长按阈值 `long_press_ms` 存 exe 同目录 `config.toml`(范围 100-5000,默认 500,缺失/损坏回退默认);`run_as_admin` 布尔字段(默认 false)控制提权模式。点「保存」写入并即时生效,未保存关闭则丢弃;面板打开期间屏蔽托盘交互(`OPTIONS_OPEN` 标志)
 - **提权/降权重启**: 保存开启提权模式时 `ShellExecuteW` runas 弹 UAC 并以 `--restart` 参数重启(取消则回滚配置);关闭时经 `/RL LIMITED` 一次性计划任务(`CapIMESwitchDeElevateTemp`)中转降权,由任务计划程序服务以普通令牌启动 `--restart` 实例(令牌 API 方案在 UAC 受限令牌下不可用);`--restart` 实例对单实例互斥体轮询重试(15s)等待旧实例退出,非提权实例启动时清理中转任务;启动时提权实例幂等确保计划任务存在
-- **按键注入**: `INPUT` 结构合成 Win+Space(CapsLock 保持状态不发生)+ CapsLock toggle(硬件状态同步)
+- **按键注入**: `INPUT` 结构合成 Win+Space(CapsLock 保持状态不发生)+ CapsLock toggle(硬件状态同步);`SendInput` 返回值与耗时必须记录(提权前台/安全桌面/输入队列阻塞会失败或阻塞)
+- **诊断日志**: `src/log.rs` 写 exe 同目录 `cap-ime-switch.log`(目录不可写回退 `%LOCALAPPDATA%\CapIMESwitch`,超过 2MB 轮转为 `.1`)。钩子回调内只调用 `log::defer_*` 入有界队列,由看门狗/后台线程落盘——低级键盘钩子回调受 `LowLevelHooksTimeout`(默认 300ms)限制,禁止在回调内做文件 I/O。日志包含启动环境快照(含该注册表超时值)、5 分钟心跳、钩子回调耗时、CapsLock 状态漂移、休眠/关机/资源管理器消息、上一会话是否正常退出;未处理异常写 `cap-ime-switch.dmp`(MiniDumpNormal)
+- **看门狗**: `WATCHDOG_TIMER_ID`(30s)巡检状态机卡死/定时器与状态不一致/CapsLock 状态漂移/消息窗口存活并写心跳;独立 `diagnostics` 线程检测主线程消息循环阻塞(阻塞时钩子回调无法执行)并兜底落盘缓冲日志
+- **消息窗口**: 必须是普通顶层隐藏窗口(style=0、从不 ShowWindow),不能用 `HWND_MESSAGE`——message-only 窗口收不到 `TaskbarCreated` 广播、`WM_QUERYENDSESSION`/`WM_ENDSESSION`、`WM_POWERBROADCAST`;提权实例需 `ChangeWindowMessageFilterEx` 放行 `TaskbarCreated`
 
 ## 修改约束
 
 - 修改键盘钩子逻辑 / 状态机时,必须同步更新 `caps.rs` 单元测试并跑通 `cargo test`
 - 修改窗口类名 / 互斥体名 / 注册表值名 / 计划任务名(`CapIMESwitchElevated`)时,需同步检查 `smoke.ps1`、`setup.iss`(AppMutex、卸载清理)中的硬编码引用;修改 `config.toml` 字段时注意 `setup.iss` 的 `[UninstallDelete]`(卸载删 `config.toml`)与 `config.rs` 的 `#[serde(default)]` 兼容
 - 修改托盘菜单命令 ID 或新增菜单项时,注意 `wnd_proc` 与 `show_tray_menu` 的对应关系(WM_COMMAND 路由)
+- 修改日志标记(如 `[hb]`/`[exit] clean`/`hook=0x`)时,同步更新 `src/log.rs` 的会话解析测试与 `smoke.ps1` 的断言(后者按 ASCII 标记匹配,Windows PowerShell 5.1 按 ANSI 读取脚本,勿在脚本断言中使用中文)
 - 新增 windows-sys feature 时先在 `Cargo.toml` 的 `[dependencies]` 中登记,勿使用 `--features` 命令行临时开启
 
 ## 验证
 
 - 逻辑变更:`cargo test`
-- 完整验证:release 构建 → `smoke.ps1`(进程存活、隐藏窗口创建、二次启动弹出提示、清理)
+- 完整验证:release 构建 → `smoke.ps1`(进程存活、隐藏窗口创建、二次启动弹出提示、`WM_CLOSE` 正常退出、日志含启动与 `[exit] clean` 标记)
 - 手工验证:运行后短按/长按 CapsLock 观察输入法切换与 CapsLock LED;提权模式需人工走一遍「选项 → 以管理员身份启动 → 保存 → UAC 确认」,确认管理员 cmd 内 CapsLock 生效、`schtasks /Query /TN CapIMESwitchElevated` 可见任务,取消勾选后任务删除并降权
+- 长跑排障:查看 exe 同目录 `cap-ime-switch.log`——`[session]` 判断上次是否异常退出;`[hb]` 的 `last_hook`/`state`/`caps_on` 与 `[hook] 回调耗时` 判断钩子是否被系统摘除;`[watchdog]` 判断消息循环阻塞;`[fatal]`+`.dmp` 判断崩溃
